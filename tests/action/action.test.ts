@@ -576,6 +576,63 @@ component_management:
   });
 });
 
+test('component badges distinguish partially covered and uncovered code', (t) => {
+  const fixture = scenario(t);
+  const config = {
+    MUSTARD_TEST_EVENT: 'push',
+    MUSTARD_TEST_CONFIG_SUFFIX: `
+badge: {enabled: true, components: [api, cli, worker]}
+component_management:
+  individual_components:
+    - {component_id: api, paths: [src/api.ts]}
+    - {component_id: cli, paths: [src/cli.ts]}
+    - {component_id: worker, paths: [src/worker.ts]}
+`,
+  };
+  for (const name of ['api', 'cli', 'worker']) {
+    writeFileSync(join(fixture.directory, `src/${name}.ts`), 'code\n'.repeat(10));
+  }
+  fixture.writeCoverage(`SF:src/api.ts
+DA:1,1
+DA:2,1
+DA:3,1
+DA:4,1
+DA:5,1
+DA:6,1
+DA:7,1
+DA:8,1
+DA:9,1
+DA:10,0
+end_of_record
+SF:src/cli.ts
+DA:1,1
+DA:2,1
+DA:3,1
+DA:4,0
+end_of_record
+SF:src/worker.ts
+DA:1,0
+end_of_record
+`);
+  ok(fixture.run({ mode: 'upload', files: 'lcov.info', 'strict-paths': 'true' }, config));
+  ok(fixture.run({}, config));
+
+  const tree = fixture.state().calls.find(({ route }) => route === '/git/trees')?.body?.tree as
+    | Array<{ path: string; content: string }>
+    | undefined;
+  assert.ok(tree);
+  const badges = new Map(tree.map(({ path, content }) => [path, content]));
+  for (const [id, message, color] of [
+    ['api', '90.00%', 'green'],
+    ['cli', '75.00%', 'orange'],
+    ['worker', '0.00%', 'red'],
+  ]) {
+    const content = badges.get(`components/${id}.json`);
+    assert.ok(content);
+    assert.deepEqual(JSON.parse(content), { schemaVersion: 1, label: id, message, color });
+  }
+});
+
 test('an incomplete push fails CI with neutral checks, keeps the last badge, and signs no baseline', (t) => {
   const fixture = scenario(t);
   fixture.writeCoverage(fullCoverage);
@@ -984,17 +1041,23 @@ test('a required suite can report zero coverable lines after retrying its shard'
   const fixture = scenario(t);
   const config = {
     MUSTARD_TEST_CONFIG_SUFFIX: `
+html: {enabled: true}
 flags: {api: {required: true, status: true}}
 component_management:
   individual_components:
     - component_id: api
+      name: API
       paths: [src/**]
       statuses: [{type: project, flags: [api], target: 80%}]
 `,
   };
   const upload = { mode: 'upload', flag: 'api', shard: 'unit' };
+  const firstAttempt = { ...config, MUSTARD_TEST_ATTEMPT: '1' };
   fixture.writeCoverage(changedCoverage);
-  ok(fixture.run({ ...upload, files: 'lcov.info' }, { ...config, MUSTARD_TEST_ATTEMPT: '1' }));
+  ok(fixture.run({ ...upload, files: 'lcov.info' }, firstAttempt));
+  const measured = ok(fixture.run({}, firstAttempt));
+  assert.match(measured.summary, /\| API \| 66\.66% \| 50\.00% \|/);
+  const earlierChecks = checks(fixture.state()).length;
   writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages/></coverage>');
   const result = ok(fixture.run({ ...upload, files: 'coverage.xml', 'if-empty': 'warn' }, config));
   assert.match(result.stdout, /::warning::.*no usable coverable lines/);
@@ -1005,8 +1068,17 @@ component_management:
   assert.equal(report.outputs['patch-coverage'], '');
   assert.equal(report.outputs['patch-total'], '0');
   assert.match(report.summary, /\| api \| — \| — \| 0\/0 \| No coverable lines \|/);
+  assert.match(report.summary, /\| API \| — \| — \|/);
+  const htmlArtifact = fixture.state().archives.findLast(({ name }) => name.startsWith('mustard-html-'));
+  assert.ok(htmlArtifact);
+  const html = (await fixture.inspect(htmlArtifact.id, ['index.html'])).get('index.html')?.toString();
+  assert.ok(html);
+  assert.match(html, /Project coverage unavailable \(no coverable lines\)/);
+  assert.doesNotMatch(html, /<details>/);
   assert.deepEqual(
-    checks(fixture.state()).map(({ body }) => [body?.name, body?.conclusion]),
+    checks(fixture.state())
+      .slice(earlierChecks)
+      .map(({ body }) => [body?.name, body?.conclusion]),
     [
       ['mustard/project', 'neutral'],
       ['mustard/patch', 'success'],
