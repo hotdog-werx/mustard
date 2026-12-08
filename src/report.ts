@@ -93,6 +93,24 @@ function unavailable(
   if (!hasUploads) return [config.uploads ? 'failure' : 'neutral', message];
 }
 
+/** Explains why a project check has no current measurement or automatic target. */
+function projectMeasurement(
+  total: number,
+  onlyEmpty: boolean,
+  rule: Gate,
+  baseline: Files | undefined,
+  config: Config,
+): [Conclusion, string] | undefined {
+  if (!total) {
+    return onlyEmpty
+      ? ['neutral', 'No coverable lines.']
+      : ['failure', 'No coverable lines matched this check’s paths and flags.'];
+  }
+  if (rule.target !== 'auto') return;
+  if (!baseline) return [config.baseline.required ? 'failure' : rule.noBaseline, 'No baseline available.'];
+  if (!baseline.size) return ['neutral', 'No coverable lines in the baseline.'];
+}
+
 /** Evaluates one coverage gate, including no-upload, no-baseline, and incomplete-diff cases. */
 function check(
   rule: Gate,
@@ -106,7 +124,9 @@ function check(
     absent,
     staleFiles,
     noCoverageMessage,
+    onlyEmpty,
   }: {
+    onlyEmpty: boolean;
     hasUploads: boolean;
     completeDiff: boolean;
     absent: string[];
@@ -129,12 +149,8 @@ function check(
     );
   const actual = totals(measured);
   if (kind === 'patch' && !actual.total) return make('success', 'No coverable lines changed.');
-  // An empty selection is 100% by arithmetic, which would let a mistyped path
-  // filter pass forever. Treat it as a configuration error instead.
-  if (!actual.total) return make('failure', 'No coverable lines matched this check’s paths and flags.');
-  if (rule.target === 'auto' && !baseline && kind === 'project') {
-    return make(config.baseline.required ? 'failure' : rule.noBaseline, 'No baseline available.');
-  }
+  const unavailableProject = projectMeasurement(actual.total, onlyEmpty, rule, baseline, config);
+  if (kind === 'project' && unavailableProject) return make(...unavailableProject);
   // A patch has no earlier equivalent, so an explicit auto target means full coverage.
   const minimum = minimumCoverage(rule, kind, baseline);
   return make(
@@ -239,6 +255,7 @@ function coverageChecks(
     freshFlags,
     carriedFlags,
   }: Pick<ReturnType<typeof prepareFlags>, 'flags' | 'freshFlags' | 'carriedFlags'>,
+  emptyFlags: ReadonlySet<string>,
   baselineFlags: FlagFiles | undefined,
   diff: Diff,
   config: Config,
@@ -266,8 +283,11 @@ function coverageChecks(
     const prior = baselineFlags
       ? view(view(union(baselineFlags, rule.flags), rule.paths), componentPaths)
       : undefined;
-    const hasSelectedUploads =
-      hasUploads && (!rule.flags.length || rule.flags.some((name) => flags.has(name)));
+    const selectedFlags = rule.flags.length
+      ? rule.flags.filter((name) => flags.has(name))
+      : [...flags.keys()];
+    const onlyEmpty = selectedFlags.length > 0 && selectedFlags.every((name) => emptyFlags.has(name));
+    const hasSelectedUploads = hasUploads && (!rule.flags.length || selectedFlags.length > 0);
     // A gate without a flag filter measures every suite, so any missing required suite makes it incomplete.
     const absent = incomplete.filter((name) => !rule.flags.length || rule.flags.includes(name));
     const staleFiles =
@@ -276,6 +296,7 @@ function coverageChecks(
         : 0;
     return check(rule, kind === 'patch' ? patchFiles(selection, diff) : selection, prior, config, kind, {
       hasUploads: hasSelectedUploads,
+      onlyEmpty,
       completeDiff,
       absent,
       staleFiles,
@@ -331,6 +352,7 @@ export function compute(
   baseline?: FlagFiles,
   completeDiff = true,
   hasPatch = true,
+  emptyFlags: ReadonlySet<string> = new Set(),
 ) {
   const prepared = prepareFlags(uploads, baseline, config);
   const { flags, freshFlags, carriedFlags, baselineFlags, missing, noData, incomplete } = prepared;
@@ -343,20 +365,27 @@ export function compute(
   const staleFiles = stalePatchCount(fresh, carriedPaths(carriedFlags), patchDiff, [], []);
   const project = totals(files);
   const oldProject = previous ? totals(previous) : undefined;
-  const delta = oldProject ? project.percent - oldProject.percent : undefined;
+  const delta = oldProject?.total && project.total ? project.percent - oldProject.percent : undefined;
   const changed = changedFiles(diff, files, patch, previous);
   const indirect = indirectChanges(diff, files, previous);
   const carriedOnly = !uploads.size && carriedFlags.size > 0 && missing.length === noData.length;
   const hasCoverage = uploads.size > 0 || carriedOnly;
   const noCoverageMessage = emptyRunMessage(uploads, baseline, config);
-  const checks = coverageChecks(prepared, baseline ? baselineFlags : undefined, patchDiff, config, {
-    hasUploads: hasCoverage,
-    noCoverageMessage,
-    completeDiff,
-    hasPatch,
-    hasIndirectChanges: indirect.length > 0,
-    incomplete,
-  });
+  const checks = coverageChecks(
+    prepared,
+    emptyFlags,
+    baseline ? baselineFlags : undefined,
+    patchDiff,
+    config,
+    {
+      hasUploads: hasCoverage,
+      noCoverageMessage,
+      completeDiff,
+      hasPatch,
+      hasIndirectChanges: indirect.length > 0,
+      incomplete,
+    },
+  );
   const patchTotal = totals(patch);
   const patchGate = config.annotations.enabled ? checks.find((result) => result.name === 'patch') : undefined;
   const annotations = annotatePatch(patch, patchGate, config.annotations.max);
@@ -364,6 +393,7 @@ export function compute(
     files,
     flags,
     carried: [...carriedFlags.keys()],
+    emptyFlags,
     missing,
     noData,
     incomplete,

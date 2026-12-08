@@ -142,11 +142,11 @@ function emptyPolicy() {
   return value;
 }
 
-/** Fails an upload without coverable lines, or warns and skips it when `if-empty` is `warn`. */
-function skipEmpty(flag: string, policy: 'error' | 'warn') {
+/** Accepts an empty report only when the caller opted in and no reported lines were discarded. */
+function acceptEmpty(flag: string, policy: 'error' | 'warn', discarded: boolean) {
   const message = 'Coverage reports contain no usable coverable lines';
-  if (policy === 'error') throw new Error(message);
-  warning(`${message}. Nothing was uploaded for flag ${flag}.`);
+  if (policy === 'error' || discarded) throw new Error(message);
+  warning(`${message}. Uploading an empty report for flag ${flag}.`);
 }
 
 /** Discovers, normalizes, and uploads coverage for the exact commit, flag, and shard represented by this job. */
@@ -166,9 +166,10 @@ export async function upload(api: GitHub, namespace: Names, workspace: string) {
   const fileInput = getInput('files');
   const paths = inputs(fileInput, workspace);
   const files: Files = new Map();
+  let discarded = false;
   const ingest = (data: string) => {
     const parsed = parseCoverage(data, format, normalize);
-    parsed.delete('');
+    if (parsed.delete('')) discarded = true;
     mergeFiles(files, parsed);
     assertBudget([files]);
   };
@@ -190,7 +191,7 @@ export async function upload(api: GitHub, namespace: Names, workspace: string) {
     if (getBooleanInput('strict-paths')) throw new Error(message);
     warning(message);
   }
-  if (!files.size) return skipEmpty(flag, ifEmpty);
+  if (!files.size) acceptEmpty(flag, ifEmpty, discarded);
   const run = integer(context.runId, 1);
   const attempt = integer(process.env.GITHUB_RUN_ATTEMPT ?? 1, 1);
   const name = uploadName(namespace.artifact, flag, run, attempt, shard);

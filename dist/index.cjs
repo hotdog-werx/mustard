@@ -150929,7 +150929,8 @@ function uploadPayload(commit, flag, files, shard, checkout) {
     flags: [flag],
     shard,
     ...checkout && checkout !== commit ? { checkout } : {},
-    files: serialize(files)
+    files: serialize(files),
+    ...!files.size ? { empty: true } : {}
   });
 }
 async function putArtifact(name, contents, retentionDays) {
@@ -151105,6 +151106,7 @@ async function loadUploads(api, event, token, namespace, checkoutDiff2) {
     throw new Error("Coverage uploads exceed the per-run size or artifact count limit");
   }
   const flags = /* @__PURE__ */ new Map();
+  const empty = /* @__PURE__ */ new Map();
   const remap = checkoutRemapper(checkoutDiff2);
   let expanded = 0;
   for (const { entry, flag, shard } of valid.sort((a, b) => a.entry.id - b.entry.id)) {
@@ -151115,11 +151117,15 @@ async function loadUploads(api, event, token, namespace, checkoutDiff2) {
     if (expanded > maxRunBytes) throw new Error("Coverage uploads exceed the per-run expanded size limit");
     const payload = record(JSON.parse(json2.toString("utf8")));
     const checkout = uploadCheckout(payload, event, flag, shard);
-    const files = await remap(deserialize(payload.files), checkout);
-    flags.set(flag, mergeFiles(flags.get(flag) ?? /* @__PURE__ */ new Map(), files));
+    const files = deserialize(payload.files);
+    if (payload.empty !== void 0 && (payload.empty !== true || files.size)) {
+      throw new Error("Invalid empty coverage upload");
+    }
+    empty.set(flag, (empty.get(flag) ?? true) && payload.empty === true);
+    flags.set(flag, mergeFiles(flags.get(flag) ?? /* @__PURE__ */ new Map(), await remap(files, checkout)));
     assertBudget(flags.values());
   }
-  return flags;
+  return { flags, emptyFlags: new Set([...empty].filter(([, value]) => value).map(([flag]) => flag)) };
 }
 async function readBaseline(bytes, commit, runId, attempt, workflow) {
   const archive = await readZip(bytes, ["report.json.gz", "summary.json", "meta.json"]);
@@ -153281,12 +153287,21 @@ function unavailable(hasUploads, absent, config, message2) {
     return ["failure", `Incomplete: required flag(s) ${flagList(absent)} did not report for this attempt.`];
   if (!hasUploads) return [config.uploads ? "failure" : "neutral", message2];
 }
+function projectMeasurement(total, onlyEmpty, rule, baseline, config) {
+  if (!total) {
+    return onlyEmpty ? ["neutral", "No coverable lines."] : ["failure", "No coverable lines matched this check\u2019s paths and flags."];
+  }
+  if (rule.target !== "auto") return;
+  if (!baseline) return [config.baseline.required ? "failure" : rule.noBaseline, "No baseline available."];
+  if (!baseline.size) return ["neutral", "No coverable lines in the baseline."];
+}
 function check(rule, measured, baseline, config, kind, {
   hasUploads,
   completeDiff,
   absent,
   staleFiles,
-  noCoverageMessage
+  noCoverageMessage,
+  onlyEmpty
 }) {
   const make = (conclusion, message2) => ({
     name: rule.name,
@@ -153303,10 +153318,8 @@ function check(rule, measured, baseline, config, kind, {
     );
   const actual = totals(measured);
   if (kind === "patch" && !actual.total) return make("success", "No coverable lines changed.");
-  if (!actual.total) return make("failure", "No coverable lines matched this check\u2019s paths and flags.");
-  if (rule.target === "auto" && !baseline && kind === "project") {
-    return make(config.baseline.required ? "failure" : rule.noBaseline, "No baseline available.");
-  }
+  const unavailableProject = projectMeasurement(actual.total, onlyEmpty, rule, baseline, config);
+  if (kind === "project" && unavailableProject) return make(...unavailableProject);
   const minimum = minimumCoverage(rule, kind, baseline);
   return make(
     actual.percent >= minimum ? "success" : "failure",
@@ -153385,7 +153398,7 @@ function coverageChecks({
   flags,
   freshFlags,
   carriedFlags
-}, baselineFlags, diff, config, {
+}, emptyFlags, baselineFlags, diff, config, {
   hasUploads,
   completeDiff,
   hasPatch,
@@ -153399,11 +153412,14 @@ function coverageChecks({
       componentPaths
     );
     const prior = baselineFlags ? view(view(union(baselineFlags, rule.flags), rule.paths), componentPaths) : void 0;
-    const hasSelectedUploads = hasUploads && (!rule.flags.length || rule.flags.some((name) => flags.has(name)));
+    const selectedFlags = rule.flags.length ? rule.flags.filter((name) => flags.has(name)) : [...flags.keys()];
+    const onlyEmpty = selectedFlags.length > 0 && selectedFlags.every((name) => emptyFlags.has(name));
+    const hasSelectedUploads = hasUploads && (!rule.flags.length || selectedFlags.length > 0);
     const absent = incomplete.filter((name) => !rule.flags.length || rule.flags.includes(name));
     const staleFiles = kind === "patch" ? stalePatchCount(selection, carriedPaths(carriedFlags, rule.flags), diff, rule.paths, componentPaths) : 0;
     return check(rule, kind === "patch" ? patchFiles(selection, diff) : selection, prior, config, kind, {
       hasUploads: hasSelectedUploads,
+      onlyEmpty,
       completeDiff,
       absent,
       staleFiles,
@@ -153443,7 +153459,7 @@ function annotatePatch(patch, patchGate, maximum) {
   }
   return annotations;
 }
-function compute(uploads, diff, config, baseline, completeDiff = true, hasPatch = true) {
+function compute(uploads, diff, config, baseline, completeDiff = true, hasPatch = true, emptyFlags = /* @__PURE__ */ new Set()) {
   const prepared = prepareFlags(uploads, baseline, config);
   const { flags, freshFlags, carriedFlags, baselineFlags, missing, noData, incomplete } = prepared;
   const fresh = union(freshFlags);
@@ -153455,20 +153471,27 @@ function compute(uploads, diff, config, baseline, completeDiff = true, hasPatch 
   const staleFiles = stalePatchCount(fresh, carriedPaths(carriedFlags), patchDiff, [], []);
   const project = totals(files);
   const oldProject = previous ? totals(previous) : void 0;
-  const delta = oldProject ? project.percent - oldProject.percent : void 0;
+  const delta = oldProject?.total && project.total ? project.percent - oldProject.percent : void 0;
   const changed = changedFiles(diff, files, patch, previous);
   const indirect = indirectChanges(diff, files, previous);
   const carriedOnly = !uploads.size && carriedFlags.size > 0 && missing.length === noData.length;
   const hasCoverage = uploads.size > 0 || carriedOnly;
   const noCoverageMessage = emptyRunMessage(uploads, baseline, config);
-  const checks = coverageChecks(prepared, baseline ? baselineFlags : void 0, patchDiff, config, {
-    hasUploads: hasCoverage,
-    noCoverageMessage,
-    completeDiff,
-    hasPatch,
-    hasIndirectChanges: indirect.length > 0,
-    incomplete
-  });
+  const checks = coverageChecks(
+    prepared,
+    emptyFlags,
+    baseline ? baselineFlags : void 0,
+    patchDiff,
+    config,
+    {
+      hasUploads: hasCoverage,
+      noCoverageMessage,
+      completeDiff,
+      hasPatch,
+      hasIndirectChanges: indirect.length > 0,
+      incomplete
+    }
+  );
   const patchTotal = totals(patch);
   const patchGate = config.annotations.enabled ? checks.find((result) => result.name === "patch") : void 0;
   const annotations = annotatePatch(patch, patchGate, config.annotations.max);
@@ -153476,6 +153499,7 @@ function compute(uploads, diff, config, baseline, completeDiff = true, hasPatch 
     files,
     flags,
     carried: [...carriedFlags.keys()],
+    emptyFlags,
     missing,
     noData,
     incomplete,
@@ -153553,8 +153577,9 @@ function markdownHeader({ report, event, baseline, configChanged, hasUploads, co
     sections.push(
       `No coverage uploads for this attempt. Project coverage was carried forward from ${baseline?.sha.slice(0, 12)}.`
     );
+  const projectLine = report.project.total ? `**Project ${percent2(report.project.percent)}** \xB7 ${delta(report.delta)}` : "**Project** \xB7 No coverable lines";
   if (hasUploads && showTotals) {
-    sections.push(`**Project ${percent2(report.project.percent)}** \xB7 ${delta(report.delta)}`);
+    sections.push(projectLine);
     if (event.base) sections.push(markdownPatch(report, completeDiff, percent2));
   }
   if (report.incomplete.length) {
@@ -153601,6 +153626,7 @@ function suiteStatus(flag, { report, baseline }) {
   if (report.incomplete.includes(flag)) return "**Missing (required)**";
   if (report.noData.includes(flag)) return "No data";
   if (report.missing.includes(flag)) return "Missing";
+  if (report.emptyFlags.has(flag)) return "No coverable lines";
   return "Uploaded";
 }
 function markdownFlags(display, comment, percent2) {
@@ -153613,7 +153639,7 @@ function markdownFlags(display, comment, percent2) {
     const project = report.flagTotals.get(flag);
     const patch = report.flagPatch.get(flag);
     const patchCell = event.base && patch?.total ? percent2(patch.percent) : "\u2014";
-    const cells = project ? [percent2(project.percent), patchCell, `${project.hit}/${project.total}`] : ["\u2014", "\u2014", "\u2014"];
+    const cells = project ? [project.total ? percent2(project.percent) : "\u2014", patchCell, `${project.hit}/${project.total}`] : ["\u2014", "\u2014", "\u2014"];
     return `| ${escapeMarkdown(flag)} | ${cells.join(" | ")} | ${suiteStatus(flag, display)} |`;
   });
   return [
@@ -153646,7 +153672,7 @@ function markdown(display, comment = false) {
   }
   if (report.componentTotals.size && include2("components")) {
     const rows = [...report.componentTotals.values()].map(
-      (item) => `| ${escapeMarkdown(item.name)} | ${percent2(item.project.percent)} | ${item.patch.total ? percent2(item.patch.percent) : "\u2014"} |`
+      (item) => `| ${escapeMarkdown(item.name)} | ${item.project.total ? percent2(item.project.percent) : "\u2014"} | ${item.patch.total ? percent2(item.patch.percent) : "\u2014"} |`
     );
     sections.push(
       ["### Components", "", "| Component | Project | Patch |", "| --- | ---: | ---: |", ...rows].join("\n")
@@ -153813,9 +153839,11 @@ ${markdown(display, true)}`;
 async function publishSummary(display) {
   await summary.addRaw(markdown(display), true).write();
   const { report, config } = display;
-  if (display.hasUploads) setOutput("project-coverage", formatPercent(report.project.percent, config));
+  if (display.hasUploads) {
+    setOutput("project-coverage", report.project.total ? formatPercent(report.project.percent, config) : "");
+  }
   setOutput("project-delta", report.delta === void 0 || !display.hasUploads ? "" : report.delta);
-  const hasPatchCoverage = report.patch.total > 0 || !report.staleFiles;
+  const hasPatchCoverage = report.patch.total > 0 || report.project.total > 0 && !report.staleFiles;
   setOutput(
     "patch-coverage",
     display.event.base && display.hasUploads && hasPatchCoverage ? formatPercent(report.patch.percent, config) : ""
@@ -154052,8 +154080,10 @@ function parseCoverage(text, requested = "auto", resolve4 = (path4) => path4) {
     files.set(file, lines);
     if (files.size > maxFiles) throw new Error("Coverage contains too many files");
   };
-  if (format === "lcov") lcov(text, add);
-  else if (format === "coveragepy-json") coveragePy(text, add);
+  if (format === "lcov") {
+    lcov(text, add);
+    if (!files.size && !/^SF:[^\r\n]+/m.test(text)) throw new Error("LCOV report has no source records");
+  } else if (format === "coveragepy-json") coveragePy(text, add);
   else if (format === "go") go(text, add);
   else xml(text, format, add, resolve4);
   return files;
@@ -154164,10 +154194,10 @@ function emptyPolicy() {
   if (value !== "error" && value !== "warn") throw new Error("if-empty must be error or warn");
   return value;
 }
-function skipEmpty(flag, policy) {
+function acceptEmpty(flag, policy, discarded) {
   const message2 = "Coverage reports contain no usable coverable lines";
-  if (policy === "error") throw new Error(message2);
-  warning(`${message2}. Nothing was uploaded for flag ${flag}.`);
+  if (policy === "error" || discarded) throw new Error(message2);
+  warning(`${message2}. Uploading an empty report for flag ${flag}.`);
 }
 async function upload(api, namespace, workspace) {
   const pull = context2.payload.pull_request;
@@ -154185,9 +154215,10 @@ async function upload(api, namespace, workspace) {
   const fileInput = getInput("files");
   const paths = inputs(fileInput, workspace);
   const files = /* @__PURE__ */ new Map();
+  let discarded = false;
   const ingest = (data) => {
     const parsed = parseCoverage(data, format, normalize3);
-    parsed.delete("");
+    if (parsed.delete("")) discarded = true;
     mergeFiles(files, parsed);
     assertBudget([files]);
   };
@@ -154206,7 +154237,7 @@ async function upload(api, namespace, workspace) {
     if (getBooleanInput("strict-paths")) throw new Error(message2);
     warning(message2);
   }
-  if (!files.size) return skipEmpty(flag, ifEmpty);
+  if (!files.size) acceptEmpty(flag, ifEmpty, discarded);
   const run = integer(context2.runId, 1);
   const attempt = integer(process.env.GITHUB_RUN_ATTEMPT ?? 1, 1);
   const name = uploadName(namespace.artifact, flag, run, attempt, shard);
@@ -154265,7 +154296,7 @@ async function uploadHtml(report, config, event, namespace, workspace) {
     parts.push("<p>Some files or lines were omitted because the report reached its size limit.</p>");
   const html = page(
     "Mustard coverage",
-    `<p>Project coverage ${formatPercent(report.project.percent, config)}</p>${parts.join("")}`
+    `<p>Project coverage ${report.project.total ? formatPercent(report.project.percent, config) : "unavailable (no coverable lines)"}</p>${parts.join("")}`
   );
   if (Buffer.byteLength(html) > maxBytes) throw new Error("HTML coverage report exceeds size limit");
   const attempt = event.attempt === 1 ? "" : `-attempt-${event.attempt}`;
@@ -154275,11 +154306,17 @@ async function uploadHtml(report, config, event, namespace, workspace) {
     retention()
   );
 }
-function badge(label, value, config) {
-  const message2 = formatPercent(value, config);
+function badge(label, { percent: value, total }, config) {
+  const message2 = total ? formatPercent(value, config) : "N/A";
   const [low, high] = config.range;
-  const color = value >= high ? "brightgreen" : value >= (low + high) / 2 ? "green" : value >= low ? "orange" : "red";
-  const fill = { brightgreen: "#367c00", green: "#427328", orange: "#985709", red: "#a52b31" }[color];
+  const color = !total ? "lightgrey" : value >= high ? "brightgreen" : value >= (low + high) / 2 ? "green" : value >= low ? "orange" : "red";
+  const fill = {
+    lightgrey: "#666666",
+    brightgreen: "#367c00",
+    green: "#427328",
+    orange: "#985709",
+    red: "#a52b31"
+  }[color];
   const left = Math.max(72, label.length * 8 + 16);
   const width = left + 78;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="22" role="img" aria-label="${escapeHtml(label)}: ${message2}"><rect width="${left}" height="22" fill="#454545"/><rect x="${left}" width="78" height="22" fill="${fill}"/><g fill="#fff" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11"><text x="${left / 2}" y="15">${escapeHtml(label)}</text><text x="${left + 39}" y="15">${message2}</text></g></svg>`;
@@ -154301,7 +154338,7 @@ async function confirmBadgeBranch(api, event, config, branch, message2) {
   }
 }
 function badgeEntries(report, config) {
-  const project = badge("coverage", report.project.percent, config);
+  const project = badge("coverage", report.project, config);
   const tree = [
     { path: "badge.json", content: project.json },
     { path: "badge.svg", content: project.svg }
@@ -154309,13 +154346,13 @@ function badgeEntries(report, config) {
   for (const name of config.badge.flags) {
     const stats = report.flagTotals.get(name);
     if (!stats) continue;
-    const { json: json2, svg } = badge(name, stats.percent, config);
+    const { json: json2, svg } = badge(name, stats, config);
     tree.push({ path: `flags/${name}.json`, content: json2 }, { path: `flags/${name}.svg`, content: svg });
   }
   for (const id of config.badge.components) {
     const component = report.componentTotals.get(id);
     if (!component) continue;
-    const { json: json2, svg } = badge(id, component.project.percent, config);
+    const { json: json2, svg } = badge(id, component.project, config);
     tree.push(
       { path: `components/${id}.json`, content: json2 },
       { path: `components/${id}.svg`, content: svg }
@@ -154455,11 +154492,18 @@ async function publishArtifacts(api, event, namespace, report, {
       [
         "summary.json",
         JSON.stringify({
-          project: report.project,
-          patch: report.patch,
+          project: measuredTotals(report.project),
+          patch: report.project.total ? report.patch : measuredTotals(report.patch),
           delta: report.delta,
-          flags: Object.fromEntries(report.flagTotals),
-          components: Object.fromEntries(report.componentTotals),
+          flags: Object.fromEntries(
+            [...report.flagTotals].map(([flag, data]) => [flag, measuredTotals(data)])
+          ),
+          components: Object.fromEntries(
+            [...report.componentTotals].map(([id2, data]) => [
+              id2,
+              { ...data, project: measuredTotals(data.project) }
+            ])
+          ),
           missing_required_flags: report.incomplete,
           files: Object.fromEntries(
             [...report.files].map(([path4, lines]) => [path4, totals(/* @__PURE__ */ new Map([[path4, lines]])).percent])
@@ -154501,6 +154545,9 @@ async function pullIsCurrent(api, event) {
   }
   return true;
 }
+function measuredTotals(data) {
+  return { ...data, percent: data.total ? data.percent : null };
+}
 function shouldPublishBadge(config, event) {
   return config.badge.enabled && event.event === "push" && event.branch === event.defaultBranch;
 }
@@ -154525,7 +154572,7 @@ async function reportCoverage(api, mode, namespace, token, workspace) {
   }
   const { base, diff, complete } = await getDiff(api, event, token);
   const { config, text, fromBase } = await loadConfig(api, event, base);
-  const uploads = await loadUploads(
+  const { flags: uploads, emptyFlags } = await loadUploads(
     api,
     event,
     token,
@@ -154538,7 +154585,7 @@ async function reportCoverage(api, mode, namespace, token, workspace) {
   const wantsBaseline = uploads.size > 0 || carriesForward(config);
   const baselineStart = wantsBaseline ? await findBaselineStart(api, event, base, config) : void 0;
   const baseline = baselineStart ? await findBaseline(api, event, baselineStart, token, config, namespace) : void 0;
-  const report = compute(uploads, diff, config, baseline?.flags, complete, !!base);
+  const report = compute(uploads, diff, config, baseline?.flags, complete, !!base, emptyFlags);
   const configChanged = await changedPolicy(api, event, fromBase, text);
   const { reportId, htmlId } = report.hasCoverage ? await publishArtifacts(api, event, namespace, report, {
     config,

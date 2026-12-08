@@ -980,20 +980,134 @@ test('keeps merge checkout line numbers and warns when the head diff is unavaila
   }
 });
 
-test('an empty report fails the upload unless if-empty is warn', (t) => {
+test('a required suite can report zero coverable lines after retrying its shard', async (t) => {
   const fixture = scenario(t);
+  const config = {
+    MUSTARD_TEST_CONFIG_SUFFIX: `
+flags: {api: {required: true, status: true}}
+component_management:
+  individual_components:
+    - component_id: api
+      paths: [src/**]
+      statuses: [{type: project, flags: [api], target: 80%}]
+`,
+  };
+  const upload = { mode: 'upload', flag: 'api', shard: 'unit' };
+  fixture.writeCoverage(changedCoverage);
+  ok(fixture.run({ ...upload, files: 'lcov.info' }, { ...config, MUSTARD_TEST_ATTEMPT: '1' }));
   writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages/></coverage>');
-  const failed = fixture.run({ mode: 'upload', files: 'coverage.xml' });
+  const result = ok(fixture.run({ ...upload, files: 'coverage.xml', 'if-empty': 'warn' }, config));
+  assert.match(result.stdout, /::warning::.*no usable coverable lines/);
+
+  const report = ok(fixture.run({ 'fail-ci': 'true' }, config));
+  assert.equal(report.outputs['missing-required-flags'], '');
+  assert.equal(report.outputs['project-coverage'], '');
+  assert.equal(report.outputs['patch-coverage'], '');
+  assert.equal(report.outputs['patch-total'], '0');
+  assert.match(report.summary, /\| api \| — \| — \| 0\/0 \| No coverable lines \|/);
+  assert.deepEqual(
+    checks(fixture.state()).map(({ body }) => [body?.name, body?.conclusion]),
+    [
+      ['mustard/project', 'neutral'],
+      ['mustard/patch', 'success'],
+      ['mustard/flag/api', 'neutral'],
+      ['mustard/component/api', 'neutral'],
+    ],
+  );
+});
+
+test('warn accepts a valid empty report and still rejects missing, invalid, or unusable input', (t) => {
+  const fixture = scenario(t);
+  const upload = { mode: 'upload', files: 'coverage.xml' };
+  const warn = { ...upload, 'if-empty': 'warn' };
+  const missing = fixture.run(warn);
+  assert.equal(missing.status, 1, missing.diagnostics);
+  assert.match(missing.stdout, /No files matched/);
+
+  writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages>');
+  const malformed = fixture.run(warn);
+  assert.equal(malformed.status, 1, malformed.diagnostics);
+
+  fixture.writeCoverage('not a coverage report');
+  const invalid = fixture.run({ ...warn, files: 'lcov.info', format: 'lcov' });
+  assert.equal(invalid.status, 1, invalid.diagnostics);
+
+  fixture.writeCoverage('SF:../elsewhere.ts\nDA:1,1\nend_of_record\n');
+  const discarded = fixture.run({ ...warn, files: 'lcov.info' });
+  assert.equal(discarded.status, 1, discarded.diagnostics);
+  assert.match(discarded.stdout, /no usable coverable lines/);
+
+  writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages/></coverage>');
+  const failed = fixture.run(upload);
   assert.equal(failed.status, 1, failed.diagnostics);
   assert.match(failed.stdout, /no usable coverable lines/);
-  const warned = ok(fixture.run({ mode: 'upload', files: 'coverage.xml', flag: 'api', 'if-empty': 'warn' }));
-  assert.match(
-    warned.stdout,
-    /::warning::Coverage reports contain no usable coverable lines\. Nothing was uploaded for flag api\./,
-  );
+  const unknown = fixture.run({ ...upload, 'if-empty': 'skip' });
+  assert.match(unknown.stdout, /if-empty must be error or warn/);
   assert.equal(fixture.state().archives.length, 0);
-  const invalid = fixture.run({ mode: 'upload', files: 'coverage.xml', 'if-empty': 'skip' });
-  assert.match(invalid.stdout, /if-empty must be error or warn/);
+});
+
+test('a required empty suite completes the report alongside a measured suite', (t) => {
+  const fixture = scenario(t);
+  const config = { MUSTARD_TEST_CONFIG_SUFFIX: 'flags: {web: {required: true}, api: {required: true}}\n' };
+  fixture.writeCoverage(fullCoverage);
+  const firstAttempt = { ...config, MUSTARD_TEST_ATTEMPT: '1' };
+  ok(fixture.run({ mode: 'upload', files: 'lcov.info', flag: 'web' }, firstAttempt));
+  const missing = fixture.run({ 'fail-ci': 'true' }, firstAttempt);
+  assert.equal(missing.status, 1, missing.diagnostics);
+  assert.equal(missing.outputs['missing-required-flags'], 'api');
+  assert.equal(missing.outputs['project-status'], 'failure');
+  assert.equal(missing.outputs['patch-status'], 'failure');
+
+  writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages/></coverage>');
+  ok(fixture.run({ mode: 'upload', files: 'coverage.xml', flag: 'api', 'if-empty': 'warn' }, config));
+  const report = ok(fixture.run({ 'fail-ci': 'true' }, config));
+  assert.equal(report.outputs['missing-required-flags'], '');
+  assert.equal(report.outputs['project-coverage'], '100.00%');
+  assert.equal(report.outputs['project-status'], 'success');
+  assert.equal(report.outputs['patch-status'], 'success');
+});
+
+test('a verified empty baseline leaves the first measured PR subject to the patch target', async (t) => {
+  const fixture = scenario(t);
+  const flags = 'flags: {api: {required: true}}';
+  const push = {
+    MUSTARD_TEST_EVENT: 'push',
+    MUSTARD_TEST_CONFIG_SUFFIX: `${flags}\nbadge: {enabled: true}\n`,
+  };
+  writeFileSync(join(fixture.directory, 'coverage.xml'), '<coverage><packages/></coverage>');
+  ok(fixture.run({ mode: 'upload', files: 'coverage.xml', flag: 'api', 'if-empty': 'warn' }, push));
+  const baseline = ok(fixture.run({ 'fail-ci': 'true' }, push));
+  const archive = await fixture.inspect(Number(baseline.outputs['report-artifact-id']), [
+    'report.json.gz',
+    'summary.json',
+    'meta.json',
+  ]);
+  const coverage = JSON.parse(archive.get('summary.json')?.toString() ?? '{}');
+  assert.equal(coverage.project.total, 0);
+  assert.equal(coverage.project.percent, null);
+  const badges = fixture.state().calls.find(({ route }) => route === '/git/trees')?.body?.tree as
+    | Array<{ path: string; content: string }>
+    | undefined;
+  assert.equal(JSON.parse(badges?.find(({ path }) => path === 'badge.json')?.content ?? '{}').message, 'N/A');
+
+  fixture.writeCoverage(changedCoverage);
+  ok(fixture.run({ mode: 'upload', files: 'lcov.info', flag: 'api' }));
+  const report = fixture.run(
+    { 'config-source': 'head', 'fail-ci': 'true' },
+    {
+      MUSTARD_TEST_HEAD_CONFIG: `require_uploads: true\nbaseline: {attestations: off, max_walk: 0}\n${flags}\n`,
+    },
+  );
+  assert.equal(report.status, 1, report.diagnostics);
+  assert.equal(report.outputs['baseline-sha'], base);
+  assert.equal(report.outputs['project-coverage'], '66.66%');
+  assert.equal(report.outputs['project-delta'], '');
+  assert.equal(report.outputs['project-status'], 'neutral');
+  assert.equal(report.outputs['patch-status'], 'failure');
+  const project = checks(fixture.state()).find(({ body }) => body?.name === 'mustard/project');
+  const output = project?.body?.output as { title: string } | undefined;
+  assert.ok(output);
+  assert.match(output.title, /No coverable lines in the baseline/);
 });
 
 test('an all-skipped PR reports carried coverage when an optional suite has no baseline data', (t) => {

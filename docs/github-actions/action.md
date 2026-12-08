@@ -32,7 +32,7 @@ For `report` on same-repository PRs, add `checks: write` and
 | `root`           | Upload          | Absolute or repo-relative prefix to strip from paths reported by the coverage tool.                                                                                    |
 | `path-fixes`     | Upload          | Newline-separated `from:to` or `from::to` prefix rewrites.                                                                                                             |
 | `strict-paths`   | Upload          | `false`. Set `true` to fail if a source path is absent from the checkout.                                                                                              |
-| `if-empty`       | Upload          | `error`. Set `warn` to log a warning and upload nothing when the reports have no coverable lines.                                                                      |
+| `if-empty`       | Upload          | `error`. Set `warn` to log a warning and record a valid report with zero coverable lines.                                                                              |
 | `config`         | All             | Repo-relative path to an explicit configuration file. Otherwise uses the [configuration discovery order](../configuration.md).                                         |
 | `config-source`  | Report          | Overrides `base` or `head` on same-repository PRs. Forks use the merge base.                                                                                           |
 | `workflow`       | Report, comment | Push workflow file whose runs hold baseline reports. Defaults to the current or triggering workflow file. Set it when PR and push checks use different workflow files. |
@@ -50,9 +50,9 @@ step to reference them in the same job.
 
 | Output                   | Value                                                                                                  |
 | ------------------------ | ------------------------------------------------------------------------------------------------------ |
-| `project-coverage`       | Project coverage as a percentage. Empty without uploads.                                               |
+| `project-coverage`       | Project coverage as a percentage. Empty without measured lines.                                        |
 | `project-delta`          | Project coverage difference from the baseline, in percentage points. Empty when it cannot be computed. |
-| `patch-coverage`         | Fresh patch coverage. Empty for pushes, runs without coverage, or patches with only stale coverage.    |
+| `patch-coverage`         | Fresh patch coverage. Empty for pushes, runs without measured lines, or patches with only stale data.  |
 | `patch-hits`             | Number of fully covered changed lines.                                                                 |
 | `patch-total`            | Number of changed coverable lines.                                                                     |
 | `baseline-sha`           | Commit SHA of the verified baseline, if available.                                                     |
