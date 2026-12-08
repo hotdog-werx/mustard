@@ -1,3 +1,11 @@
+## [0.2.2] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- Count valid empty coverage for required flags (#13) by
+  [@jamestrousdale](https://github.com/jamestrousdale) in
+  [#13](https://github.com/hotdog-werx/mustard/pull/13)
+
 ## [0.2.1] - 2026-11-27
 
 ### 🐛 Bug Fixes
