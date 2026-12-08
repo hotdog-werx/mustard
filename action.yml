@@ -28,7 +28,7 @@ inputs:
     description: Fail upload if a normalized source path is absent from the checkout.
     default: 'false'
   if-empty:
-    description: 'What upload does when the reports have no coverable lines: error, or warn and upload nothing.'
+    description: 'What upload does when the reports have no coverable lines: error, or warn and upload an empty report.'
     default: error
   config:
     description: Repository-relative Mustard configuration file path.

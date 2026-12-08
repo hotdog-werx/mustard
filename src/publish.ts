@@ -86,8 +86,11 @@ function markdownHeader(
     sections.push(
       `No coverage uploads for this attempt. Project coverage was carried forward from ${baseline?.sha.slice(0, 12)}.`,
     );
+  const projectLine = report.project.total
+    ? `**Project ${percent(report.project.percent)}** · ${delta(report.delta)}`
+    : '**Project** · No coverable lines';
   if (hasUploads && showTotals) {
-    sections.push(`**Project ${percent(report.project.percent)}** · ${delta(report.delta)}`);
+    sections.push(projectLine);
     if (event.base) sections.push(markdownPatch(report, completeDiff, percent));
   }
   if (report.incomplete.length) {
@@ -146,6 +149,7 @@ function suiteStatus(flag: string, { report, baseline }: Display) {
   if (report.incomplete.includes(flag)) return '**Missing (required)**';
   if (report.noData.includes(flag)) return 'No data';
   if (report.missing.includes(flag)) return 'Missing';
+  if (report.emptyFlags.has(flag)) return 'No coverable lines';
   return 'Uploaded';
 }
 
@@ -161,7 +165,7 @@ function markdownFlags(display: Display, comment: boolean, percent: (value: numb
     const patch = report.flagPatch.get(flag);
     const patchCell = event.base && patch?.total ? percent(patch.percent) : '—';
     const cells = project
-      ? [percent(project.percent), patchCell, `${project.hit}/${project.total}`]
+      ? [project.total ? percent(project.percent) : '—', patchCell, `${project.hit}/${project.total}`]
       : ['—', '—', '—'];
     return `| ${escapeMarkdown(flag)} | ${cells.join(' | ')} | ${suiteStatus(flag, display)} |`;
   });
@@ -203,7 +207,7 @@ export function markdown(display: Display, comment = false): string {
   if (report.componentTotals.size && include('components')) {
     const rows = [...report.componentTotals.values()].map(
       (item) =>
-        `| ${escapeMarkdown(item.name)} | ${percent(item.project.percent)} | ${item.patch.total ? percent(item.patch.percent) : '—'} |`,
+        `| ${escapeMarkdown(item.name)} | ${item.project.total ? percent(item.project.percent) : '—'} | ${item.patch.total ? percent(item.patch.percent) : '—'} |`,
     );
     sections.push(
       ['### Components', '', '| Component | Project | Patch |', '| --- | ---: | ---: |', ...rows].join('\n'),
@@ -410,9 +414,11 @@ export async function stickyComment(api: GitHub, namespace: Names, display: Disp
 export async function publishSummary(display: Display) {
   await summary.addRaw(markdown(display), true).write();
   const { report, config } = display;
-  if (display.hasUploads) setOutput('project-coverage', formatPercent(report.project.percent, config));
+  if (display.hasUploads) {
+    setOutput('project-coverage', report.project.total ? formatPercent(report.project.percent, config) : '');
+  }
   setOutput('project-delta', report.delta === undefined || !display.hasUploads ? '' : report.delta);
-  const hasPatchCoverage = report.patch.total > 0 || !report.staleFiles;
+  const hasPatchCoverage = report.patch.total > 0 || (report.project.total > 0 && !report.staleFiles);
   setOutput(
     'patch-coverage',
     display.event.base && display.hasUploads && hasPatchCoverage

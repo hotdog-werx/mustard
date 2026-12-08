@@ -231,8 +231,10 @@ export function parseCoverage(
     files.set(file, lines);
     if (files.size > maxFiles) throw new Error('Coverage contains too many files');
   };
-  if (format === 'lcov') lcov(text, add);
-  else if (format === 'coveragepy-json') coveragePy(text, add);
+  if (format === 'lcov') {
+    lcov(text, add);
+    if (!files.size && !/^SF:[^\r\n]+/m.test(text)) throw new Error('LCOV report has no source records');
+  } else if (format === 'coveragepy-json') coveragePy(text, add);
   else if (format === 'go') go(text, add);
   else xml(text, format as 'cobertura' | 'jacoco', add, resolve);
   return files;

@@ -82,7 +82,9 @@ flag, then fail. An incomplete report does not update the badge or become a
 baseline, and Mustard skips earlier baselines that lack a required flag. With
 `carryforward: true`, carried-forward coverage satisfies a required flag, and
 the flags table shows it as carried forward. Leave carryforward off for suites
-that must upload on every run. See
+that must upload on every run. A valid empty report uploaded with
+`if-empty: warn` satisfies the requirement for that run. It contributes no lines
+and appears as **No coverable lines**. See
 [combining suites](github-actions/workflow-recipes.md#combine-test-shards-or-suites).
 
 ```yaml
@@ -110,7 +112,12 @@ For `ignore`, flags, checks, and components, a plain path such as `src/api` or
 `src/**` and `**/*.test.*`. Start a regular expression with `^` to identify it
 explicitly. Mustard also recognizes some unanchored Codecov regex patterns, such
 as `test_.*.rb`, and anchors them at the start of the path. A project, flag, or
-component check that selects no coverable lines fails.
+component project check that selects no coverable lines fails if any selected
+flag supplied measured coverage. If every selected upload explicitly reported
+zero coverable lines, the project-style check is neutral. Empty reports can
+become verified baselines. An automatic project target is neutral when its
+baseline selection contains zero coverable lines. Numeric project targets apply
+once the check has measured lines.
 
 Components select paths from the combined project view. One component rule
 creates `mustard/component/core`. A component with both types uses

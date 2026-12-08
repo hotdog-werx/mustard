@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { putArtifact } from './artifacts.ts';
 import type { Names } from './artifacts.ts';
 import { maxBytes, safePath, status, totals } from './coverage.ts';
-import type { Line } from './coverage.ts';
+import type { Line, Totals } from './coverage.ts';
 import type { Config } from './config.ts';
 import { existsIn } from './paths.ts';
 import { escapeHtml } from './publish.ts';
@@ -76,7 +76,7 @@ export async function uploadHtml(
     parts.push('<p>Some files or lines were omitted because the report reached its size limit.</p>');
   const html = page(
     'Mustard coverage',
-    `<p>Project coverage ${formatPercent(report.project.percent, config)}</p>${parts.join('')}`,
+    `<p>Project coverage ${report.project.total ? formatPercent(report.project.percent, config) : 'unavailable (no coverable lines)'}</p>${parts.join('')}`,
   );
   if (Buffer.byteLength(html) > maxBytes) throw new Error('HTML coverage report exceeds size limit');
   const attempt = event.attempt === 1 ? '' : `-attempt-${event.attempt}`;
@@ -88,12 +88,25 @@ export async function uploadHtml(
 }
 
 /** Renders both a Shields-compatible payload and an SVG for one coverage total. */
-function badge(label: string, value: number, config: Config) {
-  const message = formatPercent(value, config);
+function badge(label: string, { percent: value, total }: Totals, config: Config) {
+  const message = total ? formatPercent(value, config) : 'N/A';
   const [low, high] = config.range;
-  const color =
-    value >= high ? 'brightgreen' : value >= (low + high) / 2 ? 'green' : value >= low ? 'orange' : 'red';
-  const fill = { brightgreen: '#367c00', green: '#427328', orange: '#985709', red: '#a52b31' }[color];
+  const color = !total
+    ? 'lightgrey'
+    : value >= high
+      ? 'brightgreen'
+      : value >= (low + high) / 2
+        ? 'green'
+        : value >= low
+          ? 'orange'
+          : 'red';
+  const fill = {
+    lightgrey: '#666666',
+    brightgreen: '#367c00',
+    green: '#427328',
+    orange: '#985709',
+    red: '#a52b31',
+  }[color];
   const left = Math.max(72, label.length * 8 + 16);
   const width = left + 78;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="22" role="img" aria-label="${escapeHtml(label)}: ${message}"><rect width="${left}" height="22" fill="#454545"/><rect x="${left}" width="78" height="22" fill="${fill}"/><g fill="#fff" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11"><text x="${left / 2}" y="15">${escapeHtml(label)}</text><text x="${left + 39}" y="15">${message}</text></g></svg>`;
@@ -129,7 +142,7 @@ async function confirmBadgeBranch(
 }
 
 function badgeEntries(report: Report, config: Config) {
-  const project = badge('coverage', report.project.percent, config);
+  const project = badge('coverage', report.project, config);
   const tree = [
     { path: 'badge.json', content: project.json },
     { path: 'badge.svg', content: project.svg },
@@ -137,13 +150,13 @@ function badgeEntries(report: Report, config: Config) {
   for (const name of config.badge.flags) {
     const stats = report.flagTotals.get(name);
     if (!stats) continue;
-    const { json, svg } = badge(name, stats.percent, config);
+    const { json, svg } = badge(name, stats, config);
     tree.push({ path: `flags/${name}.json`, content: json }, { path: `flags/${name}.svg`, content: svg });
   }
   for (const id of config.badge.components) {
     const component = report.componentTotals.get(id);
     if (!component) continue;
-    const { json, svg } = badge(id, component.project.percent, config);
+    const { json, svg } = badge(id, component.project, config);
     tree.push(
       { path: `components/${id}.json`, content: json },
       { path: `components/${id}.svg`, content: svg },

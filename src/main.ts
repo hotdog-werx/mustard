@@ -7,6 +7,7 @@ import type { Names } from './artifacts.ts';
 import { findBaseline, protectedBranch, signReport } from './baseline.ts';
 import { carriesForward } from './config.ts';
 import { schema, serialize, totals } from './coverage.ts';
+import type { Totals } from './coverage.ts';
 import { checkoutDiff, getDiff } from './diff.ts';
 import { publishBadge, uploadHtml } from './extras.ts';
 import { configAt, getEvent, isProtectedSource, loadConfig, sha } from './github.ts';
@@ -75,11 +76,18 @@ async function publishArtifacts(
       [
         'summary.json',
         JSON.stringify({
-          project: report.project,
-          patch: report.patch,
+          project: measuredTotals(report.project),
+          patch: report.project.total ? report.patch : measuredTotals(report.patch),
           delta: report.delta,
-          flags: Object.fromEntries(report.flagTotals),
-          components: Object.fromEntries(report.componentTotals),
+          flags: Object.fromEntries(
+            [...report.flagTotals].map(([flag, data]) => [flag, measuredTotals(data)]),
+          ),
+          components: Object.fromEntries(
+            [...report.componentTotals].map(([id, data]) => [
+              id,
+              { ...data, project: measuredTotals(data.project) },
+            ]),
+          ),
           missing_required_flags: report.incomplete,
           files: Object.fromEntries(
             [...report.files].map(([path, lines]) => [path, totals(new Map([[path, lines]])).percent]),
@@ -138,6 +146,11 @@ async function pullIsCurrent(api: GitHub, event: Event) {
   return true;
 }
 
+/** Keeps undefined project percentages out of the downloadable summary. */
+function measuredTotals(data: Totals) {
+  return { ...data, percent: data.total ? data.percent : null };
+}
+
 /** Enables badges only for default-branch pushes. */
 function shouldPublishBadge(config: Config, event: Event) {
   return config.badge.enabled && event.event === 'push' && event.branch === event.defaultBranch;
@@ -174,7 +187,7 @@ async function reportCoverage(
 
   const { base, diff, complete } = await getDiff(api, event, token);
   const { config, text, fromBase } = await loadConfig(api, event, base);
-  const uploads = await loadUploads(api, event, token, namespace, (checkout) =>
+  const { flags: uploads, emptyFlags } = await loadUploads(api, event, token, namespace, (checkout) =>
     checkoutDiff(api, event, token, checkout),
   );
   info(
@@ -186,7 +199,7 @@ async function reportCoverage(
   const baseline = baselineStart
     ? await findBaseline(api, event, baselineStart, token, config, namespace)
     : undefined;
-  const report = compute(uploads, diff, config, baseline?.flags, complete, !!base);
+  const report = compute(uploads, diff, config, baseline?.flags, complete, !!base, emptyFlags);
 
   const configChanged = await changedPolicy(api, event, fromBase, text);
   const { reportId, htmlId } = report.hasCoverage

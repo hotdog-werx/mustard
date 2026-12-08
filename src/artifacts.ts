@@ -80,6 +80,7 @@ export function uploadPayload(commit: string, flag: string, files: Files, shard?
     shard,
     ...(checkout && checkout !== commit ? { checkout } : {}),
     files: serialize(files),
+    ...(!files.size ? { empty: true } : {}),
   });
 }
 
@@ -268,7 +269,7 @@ export async function loadUploads(
   token: string,
   namespace: Names,
   checkoutDiff?: (checkout: string) => Promise<Diff | undefined>,
-): Promise<FlagFiles> {
+) {
   const all = await listArtifacts(api, event.repo, event.runId);
   const prefix = `${namespace.artifact}-upload-`;
   const pattern = new RegExp(
@@ -309,6 +310,7 @@ export async function loadUploads(
     throw new Error('Coverage uploads exceed the per-run size or artifact count limit');
   }
   const flags: FlagFiles = new Map();
+  const empty = new Map<string, boolean>();
   const remap = checkoutRemapper(checkoutDiff);
   let expanded = 0;
   for (const { entry, flag, shard } of valid.sort((a, b) => a.entry.id - b.entry.id)) {
@@ -322,11 +324,15 @@ export async function loadUploads(
     if (expanded > maxRunBytes) throw new Error('Coverage uploads exceed the per-run expanded size limit');
     const payload = record(JSON.parse(json.toString('utf8')));
     const checkout = uploadCheckout(payload, event, flag, shard);
-    const files = await remap(deserialize(payload.files), checkout);
-    flags.set(flag, mergeFiles(flags.get(flag) ?? new Map(), files));
+    const files = deserialize(payload.files);
+    if (payload.empty !== undefined && (payload.empty !== true || files.size)) {
+      throw new Error('Invalid empty coverage upload');
+    }
+    empty.set(flag, (empty.get(flag) ?? true) && payload.empty === true);
+    flags.set(flag, mergeFiles(flags.get(flag) ?? new Map(), await remap(files, checkout)));
     assertBudget(flags.values());
   }
-  return flags;
+  return { flags, emptyFlags: new Set([...empty].filter(([, value]) => value).map(([flag]) => flag)) };
 }
 
 /** Decodes a baseline report after matching its metadata to the trusted push, workflow, and attempt. */
